@@ -5,6 +5,7 @@ import (
 	"errors"
 )
 
+// Deprecated: MultiPanel merges memberships. Use per-inbound routing for multiple nodes.
 type MultiPanel struct {
 	Panels []Panel
 }

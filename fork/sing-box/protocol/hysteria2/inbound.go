@@ -194,6 +194,9 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 	return h.service.Start(packetConn)
 }
 
+// UDPConn exposes the bound socket for in-process readiness checks.
+func (h *Inbound) UDPConn() *net.UDPConn { return h.listener.UDPConn() }
+
 func (h *Inbound) Close() error {
 	return common.Close(
 		h.listener,

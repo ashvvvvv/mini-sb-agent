@@ -1,4 +1,4 @@
-//go:build with_utls
+//go:build with_utls || with_vless || !minimal
 
 package tls
 
@@ -93,6 +93,9 @@ func NewRealityServer(ctx context.Context, logger log.Logger, options option.Inb
 		tlsConfig.ShortIds[[8]byte{0}] = true
 	} else {
 		for i, shortIDString := range options.Reality.ShortID {
+			if len(shortIDString) > 16 {
+				return nil, E.New("invalid short_id[", i, "]")
+			}
 			var shortID [8]byte
 			decodedLen, err := hex.Decode(shortID[:], []byte(shortIDString))
 			if err != nil {

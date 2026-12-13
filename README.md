@@ -3,12 +3,12 @@
 基于sing-box的轻量级魔改版内核节点管理客户端，面向内存受限的 NAT VPS / 小内存机器。
 目前兼容xboard使用。
 单进程即可运行多协议、多节点拓扑。
-支持vless reality/Hy2 inbound   direct/Shadowsocks  outbound自由搭配构建且数量不限。
+支持 VLESS Reality / Hysteria2 入站，每个节点可独立选择 direct、Shadowsocks 或 SOCKS5 出站。
 
 ## 特性
 
 - **多节点拓扑**：单进程运行任意数量的 VLESS Reality / Hysteria2 入站（支持同类型多节点）
-- **每节点独立出站**：direct 直出或远端 Shadowsocks，按节点自由组合
+- 所有构建均含 direct 和 SOCKS5 出站，Shadowsocks 出站可按需裁剪
 - **节点隔离**：用户、流量统计、出站按节点隔离，面板按节点入账
 - **用户热更新**：面板增删用户 / 改限速不断连（delta 同步）
 - **双层限速**：面板用户级限速（热更新）+ 进程级总限速，上传 / 下载方向独立
@@ -43,7 +43,22 @@
 
 安装器会读取 topology.json 自动选择最小可用构建，资产缺失时回退全量
 ss出站需在topology.json内自行添加
-后续会写配套面板并支持outbound ss自动下发、热更新
+
+## V2.1 控制面
+
+默认沿用 V1 的 `-panel-url`、`-panel-token`、`-panel-node-id`、`-panel-hy2-node-id` 和 `-topology`。启用 `-panel-v2` 后，面板统一下发拓扑和各入站的用户列表，无需预生成配置。请将 `V2_VERSION` 设为支持 V2 的发布版本，使用一次性入网码安装。
+
+```sh
+sh install.sh --panel-v2 --version "$V2_VERSION" \
+  --panel-url https://agent.example.com --agent-uid edge-01 \
+  --bootstrap-token "$BOOTSTRAP_TOKEN" --state-dir /var/lib/mini-sb-agent \
+  --ring-retention 72h --yes
+```
+
+- 直接运行时，按 `-panel-token`、`PANEL_TOKEN` 环境变量、`-env-file` 中的 `PANEL_TOKEN` 依次取值。缺少正式凭据时用 `-bootstrap-token` 或 `BOOTSTRAP_TOKEN` 换取并原子写回正式凭据。凭据文件默认是 `<state-dir>/agent.env`，安装器使用 `/opt/mini-sb-agent/env`，权限为 `0600`。
+- `-state-dir` 默认是当前目录，安装器默认使用 `/var/lib/mini-sb-agent`。每个 Agent 独占一个持久化目录。`-state-file` 默认是该目录下的 `outbox.json`。`-checkpoint-every` 默认目标周期为 10 秒。`-ring-retention` 默认在磁盘保留 72 小时的已确认批次，超窗缺口可能需要人工核账。
+- 用户、限速和同步周期在进程内更新。拓扑变更先校验并写入 `topology.candidate.json`，随后关闭数据通路，持久化末批流量，最多等待 10 秒上报，再以 `75` 退出。systemd / OpenRC 约 2 秒后重启。新进程在 5 秒内检查所有监听，成功后晋升为 `topology.last-good.json`，失败则回退并保留最新用户撤销。相同版本和摘要按失败锁退避，可用 `-retry-topology` 手动重试。
+- `nodes: []` 停止代理，保留对账、尾账上报和后续部署。`SIGHUP` 立即同步，`SIGINT` / `SIGTERM` 触发有序退出。
 
 ## 安装
 
@@ -94,8 +109,7 @@ topology.json 只声明"有哪些节点 + 每个节点的流量向哪上报"（�
 
 - `node_id` / `node_type`：面板上的节点 ID 与协议（vless / hysteria）；
   监听端口、Reality 私钥、用户列表均由面板自动拉取，hy2 证书自动生成
-- `outbound`：`direct` 直出，或 `shadowsocks` 四件套
-  （server / server_port / method / password，须与落地机 SS 服务端一致）
+- `outbound` 可选 `direct`、`shadowsocks` / `ss`（server、server_port、method、password）或 `socks5` / `socks`（server、server_port，可选 username、password）。
 
 改出站 / 加减节点：编辑 topology.json 后 `systemctl restart mini-sb-agent`
 。面板用户列表的增删改不需要重启，每分钟自动同步。
@@ -145,9 +159,9 @@ go build -tags with_utls -o mini-sb-agent ./cmd/mini-sb-agent
 
 ## 兼容性
 
-- 面板：Xboard（UniProxy 协议）
-- Go 1.25+，Linux amd64 / arm64
-- 入站：VLESS Reality、Hysteria2；出站：direct、Shadowsocks
+- 支持 Xboard UniProxy V1 和 V2.1 控制面
+- Go 1.26+，Linux amd64 / arm64
+- 支持 VLESS Reality、Hysteria2 入站和 direct、Shadowsocks、SOCKS5 出站
 
 ## 免责声明
 

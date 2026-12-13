@@ -35,6 +35,12 @@ CONFIG_URL=""
 CONFIG_FILE=""
 PANEL_URL=""
 PANEL_TOKEN=""
+PANEL_V2=0
+AGENT_UID=""
+BOOTSTRAP_TOKEN=""
+STATE_DIR="/var/lib/mini-sb-agent"
+RING_RETENTION="72h"
+PROBE_MODE=""
 PANEL_NODE_ID=""
 START_SERVICE="1"
 FORCE="0"
@@ -90,6 +96,11 @@ mini-sb-agent one-click installer
 参数：
   --panel-url URL                  Xboard/面板地址，例如 https://board.example.com
   --panel-token TOKEN              面板节点 token
+  --panel-v2                       使用 V2.1 控制面，跳过 V1 节点探测和配置生成
+  --agent-uid UID                  V2 Agent 标识
+  --bootstrap-token TOKEN          V2 一次性入网码，可替代 --panel-token
+  --state-dir PATH                 V2 状态目录，默认 /var/lib/mini-sb-agent
+  --ring-retention DURATION        V2 已确认流量保留时间，默认 72h
   --node-mode MODE                 节点模式：vless、hy2、both
   --panel-node-id ID               兼容旧参数；单节点模式下等同对应节点 ID
   --vless-node-id ID               VLESS Reality 节点 ID
@@ -133,7 +144,9 @@ json_escape() {
 
 shell_quote() {
   # Quote one value for a POSIX sh assignment file.
-  printf '%s' "$1" | sed "s/'/'\\''/g; 1s/^/'/; \$s/\$/'/"
+  printf "'"
+  printf '%s' "$1" | sed "s/'/'\\\\''/g"
+  printf "'"
 }
 
 is_tty() { [ -t 1 ] && [ -r /dev/tty ]; }
@@ -242,6 +255,11 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --panel-url) PANEL_URL="${2:-}"; shift 2 ;;
     --panel-token) PANEL_TOKEN="${2:-}"; shift 2 ;;
+    --panel-v2) PANEL_V2=1; shift ;;
+    --agent-uid) AGENT_UID="${2:-}"; shift 2 ;;
+    --bootstrap-token) BOOTSTRAP_TOKEN="${2:-}"; shift 2 ;;
+    --state-dir) STATE_DIR="${2:-}"; shift 2 ;;
+    --ring-retention) RING_RETENTION="${2:-}"; shift 2 ;;
     --panel-node-id) PANEL_NODE_ID="${2:-}"; shift 2 ;;
     --node-mode) NODE_MODE="${2:-}"; shift 2 ;;
     --vless-node-id) VLESS_NODE_ID="${2:-}"; shift 2 ;;
@@ -321,7 +339,13 @@ install_pkgs_if_needed() {
 
 install_pkgs_if_needed 0
 
-if [ "$INTERACTIVE" = "1" ] || { [ "$INTERACTIVE" = "auto" ] && is_tty && { [ -z "$PANEL_URL" ] || [ -z "$PANEL_TOKEN" ] || { [ -z "$PANEL_NODE_ID" ] && [ -z "$VLESS_NODE_ID" ] && [ -z "$HY2_NODE_ID" ] && [ -z "$TOPOLOGY_FILE" ] && [ -z "$TOPOLOGY_URL" ]; }; }; }; then
+if [ "$PANEL_V2" = 1 ]; then
+  [ -n "$AGENT_UID" ] || err "V2 缺少 --agent-uid"
+  [ -n "$PANEL_TOKEN" ] || [ -n "$BOOTSTRAP_TOKEN" ] || err "V2 需要 --panel-token 或 --bootstrap-token"
+  [ -n "$STATE_DIR" ] && [ -n "$RING_RETENTION" ] || err "V2 状态目录和保留时间不能为空"
+  [ -z "$PANEL_TOKEN" ] || BOOTSTRAP_TOKEN=""
+  NODE_MODE="v2"
+elif [ "$INTERACTIVE" = "1" ] || { [ "$INTERACTIVE" = "auto" ] && is_tty && { [ -z "$PANEL_URL" ] || [ -z "$PANEL_TOKEN" ] || { [ -z "$PANEL_NODE_ID" ] && [ -z "$VLESS_NODE_ID" ] && [ -z "$HY2_NODE_ID" ] && [ -z "$TOPOLOGY_FILE" ] && [ -z "$TOPOLOGY_URL" ]; }; }; }; then
   interactive_collect
 fi
 
@@ -374,9 +398,11 @@ if [ -n "$PROBE_MODE" ]; then
 fi
 
 [ -n "$PANEL_URL" ] || err "缺少 --panel-url；可直接运行 sh install.sh 进入交互式安装"
-[ -n "$PANEL_TOKEN" ] || err "缺少 --panel-token；可直接运行 sh install.sh 进入交互式安装"
+[ "$PANEL_V2" = 1 ] || [ -n "$PANEL_TOKEN" ] || err "缺少 --panel-token；可直接运行 sh install.sh 进入交互式安装"
 
-if [ -n "$TOPOLOGY_FILE" ] || [ -n "$TOPOLOGY_URL" ]; then
+if [ "$PANEL_V2" = 1 ]; then
+  [ -z "$TOPOLOGY_FILE$TOPOLOGY_URL$CONFIG_FILE$CONFIG_URL" ] || err "V2 由面板下发拓扑，不能指定本地拓扑或配置"
+elif [ -n "$TOPOLOGY_FILE" ] || [ -n "$TOPOLOGY_URL" ]; then
   # 多节点拓扑模式
   [ -n "$TOPOLOGY_FILE" ] && [ -n "$TOPOLOGY_URL" ] && err "--topology-file 和 --topology-url 只能二选一"
   [ -n "$CONFIG_FILE" ] && err "拓扑模式下不能用 --config-file（config 由 agent 启动时自动生成）"
@@ -485,6 +511,9 @@ fi
   sha256sum -c "$ASSET.sha256"
 )
 chmod 0755 "$TMPDIR/$ASSET"
+if [ "$PANEL_V2" = 1 ] && ! "$TMPDIR/$ASSET" -h 2>&1 | grep -q -- '-panel-v2'; then
+  err "当前构建不支持 V2，请用 --version 或 MINI_SB_BASE_URL 指定支持 -panel-v2 的构建"
+fi
 
 info "停止旧服务并清理本程序旧文件"
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -501,7 +530,13 @@ fi
 if [ -x "$INSTALL_DIR/$APP" ]; then
   pkill -f "$INSTALL_DIR/$APP" 2>/dev/null || true
 fi
-rm -rf "$INSTALL_DIR" "$RUN_DIR"
+if [ "$PANEL_V2" = 1 ]; then
+  # 保留可能位于安装目录内的双槽、证书和未确认流量。
+  rm -f "$INSTALL_DIR/generate-config.sh"
+else
+  rm -rf "$INSTALL_DIR"
+fi
+rm -rf "$RUN_DIR"
 rm -f /tmp/mini-sb-agent.sock
 
 info "安装到 $INSTALL_DIR"
@@ -515,7 +550,19 @@ if [ "$NODE_MODE" = "topology" ]; then
   fi
 fi
 
-if [ -n "$CONFIG_FILE" ]; then
+if [ "$PANEL_V2" = 1 ]; then
+  (umask 077; mkdir -p "$STATE_DIR")
+  if [ -n "$PANEL_TOKEN" ]; then
+    tok_tmp=$(mktemp "$STATE_DIR/.agent.env.XXXXXX")
+    printf 'PANEL_TOKEN=%s\n' "$PANEL_TOKEN" > "$tok_tmp"
+    chmod 0600 "$tok_tmp"
+    mv -f "$tok_tmp" "$STATE_DIR/agent.env"
+    PANEL_TOKEN=""
+    BOOTSTRAP_TOKEN=""
+  elif [ -n "$BOOTSTRAP_TOKEN" ]; then
+    rm -f "$STATE_DIR/agent.env"
+  fi
+elif [ -n "$CONFIG_FILE" ]; then
   [ -f "$CONFIG_FILE" ] || err "config-file 不存在：$CONFIG_FILE"
   install -m 0600 "$CONFIG_FILE" "$INSTALL_DIR/config.json"
 elif [ -n "$CONFIG_URL" ]; then
@@ -530,7 +577,13 @@ if [ "$NODE_MODE" = "topology" ]; then
   # 拓扑模式下 config.json 由 agent 启动时自动生成；topology.json 落盘保存
   install -m 0600 "$TOPOLOGY_SRC" "$INSTALL_DIR/topology.json"
 fi
-cat > "$INSTALL_DIR/env" <<EOF
+env_tmp=$(mktemp "$INSTALL_DIR/.env.XXXXXX")
+cat > "$env_tmp" <<EOF
+PANEL_V2=$PANEL_V2
+AGENT_UID=$(shell_quote "$AGENT_UID")
+STATE_DIR=$(shell_quote "$STATE_DIR")
+RING_RETENTION=$(shell_quote "$RING_RETENTION")
+BOOTSTRAP_TOKEN=$(shell_quote "$BOOTSTRAP_TOKEN")
 PANEL_URL=$(shell_quote "$PANEL_URL")
 PANEL_TOKEN=$(shell_quote "$PANEL_TOKEN")
 NODE_MODE=$(shell_quote "$NODE_MODE")
@@ -550,8 +603,12 @@ GODEBUG=$(shell_quote "$GODEBUG")
 SCAVENGE_EVERY=$(shell_quote "$SCAVENGE_EVERY")
 TOPOLOGY_INSTALLED=$(shell_quote "$( [ "$NODE_MODE" = "topology" ] && printf '%s' "$INSTALL_DIR/topology.json" )")
 EOF
-chmod 0600 "$INSTALL_DIR/env"
+chmod 0600 "$env_tmp"
+mv -f "$env_tmp" "$INSTALL_DIR/env"
 
+pre_start=""
+if [ "$PANEL_V2" != 1 ]; then
+pre_start="ExecStartPre=$INSTALL_DIR/generate-config.sh"
 cat > "$INSTALL_DIR/generate-config.sh" <<'EOF'
 #!/bin/sh
 set -eu
@@ -576,6 +633,7 @@ fi
 "$APP" "$@"
 EOF
 chmod 0755 "$INSTALL_DIR/generate-config.sh"
+fi
 
 cat > "$INSTALL_DIR/run.sh" <<'EOF'
 #!/bin/sh
@@ -583,9 +641,24 @@ set -eu
 APP="/opt/mini-sb-agent/mini-sb-agent"
 CONFIG="/opt/mini-sb-agent/config.json"
 API="unix:/run/mini-sb-agent/stats.sock"
-. /opt/mini-sb-agent/env
+INSTALL_DIR="/opt/mini-sb-agent"
+. "$INSTALL_DIR/env"
 export GOMAXPROCS GOMEMLIMIT GOGC GODEBUG
-if [ -n "${TOPOLOGY_INSTALLED:-}" ]; then
+if [ "${PANEL_V2:-0}" = 1 ]; then
+  TOKEN_FILE="$STATE_DIR/agent.env"
+  if [ -f "$TOKEN_FILE" ]; then
+    unset PANEL_TOKEN BOOTSTRAP_TOKEN
+  elif [ -n "${PANEL_TOKEN:-}" ]; then
+    export PANEL_TOKEN
+    unset BOOTSTRAP_TOKEN
+  else
+    unset PANEL_TOKEN
+    export BOOTSTRAP_TOKEN
+  fi
+  set -- -panel-v2 -agent-uid "$AGENT_UID" -panel-url "$PANEL_URL" \
+    -env-file "$TOKEN_FILE" -state-dir "$STATE_DIR" -ring-retention "$RING_RETENTION" \
+    -panel-every "$PANEL_EVERY" -api "$API"
+elif [ -n "${TOPOLOGY_INSTALLED:-}" ]; then
   # 多节点拓扑模式：config 由 agent 启动时按 topology.json 自动生成
   set -- \
     -config "$CONFIG" \
@@ -687,10 +760,12 @@ Environment=GOMEMLIMIT=$GOMEMLIMIT
 Environment=GOGC=$GOGC
 Environment=GODEBUG=$GODEBUG
 RuntimeDirectory=mini-sb-agent
-ExecStartPre=/opt/mini-sb-agent/generate-config.sh
+$pre_start
 ExecStart=/opt/mini-sb-agent/run.sh
 Restart=always
-RestartSec=3
+RestartSec=2
+RestartForceExitStatus=75
+KillMode=control-group
 LimitNOFILE=1048576
 WorkingDirectory=$INSTALL_DIR
 
@@ -715,13 +790,17 @@ EOF
 name="mini-sb-agent"
 description="mini-sb-agent"
 command="/opt/mini-sb-agent/run.sh"
-command_background="yes"
+supervisor="supervise-daemon"
+respawn_delay=2
+respawn_max=0
 pidfile="/run/mini-sb-agent/mini-sb-agent.pid"
 output_log="/var/log/mini-sb-agent.log"
 error_log="/var/log/mini-sb-agent.err"
 start_pre() {
   checkpath -d -m 0755 /run/mini-sb-agent
-  /opt/mini-sb-agent/generate-config.sh
+  if [ -x /opt/mini-sb-agent/generate-config.sh ]; then
+    /opt/mini-sb-agent/generate-config.sh
+  fi
 }
 EOF
   chmod 0755 "/etc/init.d/$SERVICE_NAME"

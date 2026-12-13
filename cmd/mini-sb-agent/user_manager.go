@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"sync"
 
 	"mini-sb-agent/counter"
@@ -36,6 +37,12 @@ func (p limiterPair) Close() {
 	p.tx.Close()
 }
 
+// FlowOverride distinguishes an explicit non-Vision flow from the V1 default.
+type FlowOverride struct {
+	Flow string
+	Set  bool
+}
+
 // UserManager keeps per-inbound user snapshots so that multiple nodes of the
 // same protocol never share credentials, and applies authentication deltas
 // only (speed-limit changes must not disconnect live sessions).
@@ -49,22 +56,44 @@ type UserManager struct {
 	users     map[int]panelapi.User
 	bySecret  map[string]int
 	byInbound map[string]map[int]panelapi.User
+	flows     map[string]FlowOverride // guarded by applyMu
 	nodeLimit *limiterPair
 	limiters  map[int]*limiterPair
 }
 
 func NewUserManager(nodeMbps int) *UserManager {
-	var nodeLim *limiterPair
-	if nodeMbps > 0 {
-		p := newLimiterPair(mbpsToBytes(nodeMbps))
-		nodeLim = &p
-	}
+	// Even unlimited connections must retain the same pair across hot updates.
+	p := newLimiterPair(mbpsToBytes(nodeMbps))
 	return &UserManager{
 		users:     make(map[int]panelapi.User),
 		bySecret:  make(map[string]int),
 		byInbound: make(map[string]map[int]panelapi.User),
-		nodeLimit: nodeLim,
+		nodeLimit: &p,
 		limiters:  make(map[int]*limiterPair),
+	}
+}
+
+func (m *UserManager) SetNodeRate(mbps int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nodeLimit.SetRate(mbpsToBytes(mbps))
+}
+
+// SetInboundFlows installs the structural flow settings before adding users.
+func (m *UserManager) SetInboundFlows(flows map[string]FlowOverride) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	m.flows = maps.Clone(flows)
+}
+
+func (m *UserManager) Close() {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nodeLimit.Close()
+	for id := range m.limiters {
+		m.closeLimiterLocked(id)
 	}
 }
 
@@ -97,8 +126,8 @@ func secretsFrom(users map[int]panelapi.User) map[string]int {
 	return out
 }
 
-// ApplyBox applies one shared user list to every inbound (legacy single- or
-// dual-node mode). With no inbounds it only refreshes global state.
+// ApplyBox applies one shared user list to every inbound in single-node or
+// local mode. With no inbounds it only refreshes global state.
 func (m *UserManager) ApplyBox(inbounds map[string]adapter.Inbound, users []panelapi.User) error {
 	if len(inbounds) == 0 {
 		return m.applyGlobal(users)
@@ -135,7 +164,7 @@ func (m *UserManager) ApplyBoxByInbound(inbounds map[string]adapter.Inbound, use
 		if old == nil {
 			old = map[int]panelapi.User{}
 		}
-		handled, err := applyVLESSUsers(raw, tag, next, old)
+		handled, err := applyVLESSUsers(raw, tag, next, old, m.flows[tag])
 		if err != nil {
 			return err
 		}
@@ -261,10 +290,7 @@ func (m *UserManager) InboundSnapshot(tag string) map[int]panelapi.User {
 func (m *UserManager) DirectionalLimiters(user string) (nodeRead, nodeWrite, userRead, userWrite *counter.RateLimiter) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.nodeLimit != nil {
-		nodeRead = m.nodeLimit.rx
-		nodeWrite = m.nodeLimit.tx
-	}
+	nodeRead, nodeWrite = m.nodeLimit.rx, m.nodeLimit.tx
 	if userRateLimitBuildEnabled {
 		if id, ok := m.bySecret[user]; ok {
 			if p := m.limiters[id]; p != nil {
@@ -279,18 +305,6 @@ func (m *UserManager) DirectionalLimiters(user string) (nodeRead, nodeWrite, use
 // Limiters returns a representative limiter for inspection / testing.
 // Deprecated: prefer DirectionalLimiters for connection wiring.
 func (m *UserManager) Limiters(user string) (*counter.RateLimiter, *counter.RateLimiter) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var nodeLim, userLim *counter.RateLimiter
-	if m.nodeLimit != nil {
-		nodeLim = m.nodeLimit.rx
-	}
-	if userRateLimitBuildEnabled {
-		if id, ok := m.bySecret[user]; ok {
-			if p := m.limiters[id]; p != nil {
-				userLim = p.rx
-			}
-		}
-	}
+	nodeLim, _, userLim, _ := m.DirectionalLimiters(user)
 	return nodeLim, userLim
 }

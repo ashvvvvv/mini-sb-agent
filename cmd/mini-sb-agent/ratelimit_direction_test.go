@@ -15,6 +15,9 @@ import (
 )
 
 func TestUserRateLimitAppliesBeforeDownloadWrite(t *testing.T) {
+	if !userRateLimitBuildEnabled {
+		t.Skip("per-user rate limiting is disabled in this build")
+	}
 	users := NewUserManager(0)
 	if err := users.ApplyBox(map[string]adapter.Inbound{}, []panelapi.User{{ID: 7, UUID: "uuid-7", SpeedLimit: 1}}); err != nil {
 		t.Fatal(err)

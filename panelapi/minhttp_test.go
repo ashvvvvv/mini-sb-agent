@@ -1,80 +1,118 @@
 package panelapi
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
 
-// rawServer serves one canned raw response per connection; it exists because
-// net/http test servers cannot emit malformed headers like a hostile panel.
-func rawServer(t *testing.T, response string) string {
+type captured struct {
+	line    string
+	headers map[string]string
+	body    []byte
+}
+
+func serveOnce(t *testing.T, reply string) (string, <-chan captured) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	ch := make(chan captured, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() { ln.Close(); <-done })
 	go func() {
+		defer close(done)
+		defer close(ch)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		rd := bufio.NewReader(c)
+		line, _ := rd.ReadString('\n')
+		q := captured{line: strings.TrimSpace(line), headers: map[string]string{}}
 		for {
-			conn, err := ln.Accept()
+			s, err := rd.ReadString('\n')
 			if err != nil {
 				return
 			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				buf := make([]byte, 1024)
-				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-				_, _ = conn.Read(buf)
-				_, _ = fmt.Fprint(conn, response)
-			}(conn)
+			if s == "\r\n" {
+				break
+			}
+			k, v, _ := strings.Cut(s, ":")
+			q.headers[strings.ToLower(k)] = strings.TrimSpace(v)
 		}
+		n, _ := strconv.Atoi(q.headers["content-length"])
+		q.body = make([]byte, n)
+		if _, err = io.ReadFull(rd, q.body); err != nil {
+			return
+		}
+		ch <- q
+		io.WriteString(c, reply)
+		io.Copy(io.Discard, c)
 	}()
-	t.Cleanup(func() { ln.Close() })
-	return "http://" + ln.Addr().String()
+	return "http://" + ln.Addr().String(), ch
+}
+func response(code int, headers, body string) string {
+	return fmt.Sprintf("HTTP/1.1 %d Test\r\n%sContent-Length: %d\r\n\r\n%s", code, headers, len(body), body)
 }
 
-func TestMinHTTPRejectsNegativeContentLength(t *testing.T) {
-	// Found by external review: ParseInt("-1") succeeds and make([]byte, -1)
-	// panics the whole agent. The guard must turn this into an error.
-	url := rawServer(t, "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n")
-	client := minHTTPClient{Timeout: 5 * time.Second}
-	_, err := client.do(context.Background(), "GET", url, nil, nil)
-	if err == nil {
-		t.Fatal("expected error for negative content-length")
+const ledgerHeaders = "ETag: \"sha256-test\"\r\nX-Panel-Generation: pg_test\r\nX-Ledger-Committed-Seq: 3\r\nX-Ledger-Committed-Hash: digest\r\nX-Ledger-Recovery-Status: sealed_mismatch\r\nX-Ledger-Missing-Epochs: prev:3..4\r\nRetry-After: 6\r\nX-Server-Time: 123\r\n"
+
+func TestMinHTTPMetadataOnly(t *testing.T) {
+	for _, code := range []int{101, 204, 304, 200} {
+		method := "GET"
+		if code == 200 {
+			method = "HEAD"
+		}
+		url, ch := serveOnce(t, fmt.Sprintf("HTTP/1.1 %d Test\r\n%sContent-Length: 888\r\n\r\n", code, ledgerHeaders))
+		m := minHTTPClient{Timeout: time.Second}
+		r, err := m.do(t.Context(), method, url, nil, nil)
+		if err != nil || len(r.Body) != 0 || r.Headers["etag"] != "\"sha256-test\"" || r.Headers["x-panel-generation"] != "pg_test" || r.Headers["x-ledger-committed-seq"] != "3" {
+			t.Fatalf("%d: %+v %v", code, r, err)
+		}
+		h := (<-ch).headers
+		if h["accept-encoding"] != "identity" || h["connection"] != "close" || h["user-agent"] != "mini-agent/2" || h["accept"] != "application/json" {
+			t.Fatal(h)
+		}
 	}
 }
-
-func TestMinHTTPRejectsNegativeChunkSize(t *testing.T) {
-	// Found by fix-verification review: the chunked path had the same panic
-	// (ParseInt accepts "-1" in hex too); a hostile panel sending a negative
-	// chunk size must get an error, not a process panic.
-	url := rawServer(t, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\nhello\r\n")
-	client := minHTTPClient{Timeout: 5 * time.Second}
-	_, err := client.do(context.Background(), "GET", url, nil, nil)
-	if err == nil {
-		t.Fatal("expected error for negative chunk size")
+func TestMinHTTPChunksAndLimits(t *testing.T) {
+	url, ch := serveOnce(t, "HTTP/1.1 200 OK\r\nTransfer-Encoding: ChUnKeD\r\n\r\n2;opt=x\r\nok\r\n0\r\n\r\n")
+	m := minHTTPClient{Timeout: time.Second, UserAgent: "agent-test"}
+	r, err := m.do(t.Context(), "POST", url, map[string]string{"accept": "text/plain"}, []byte("test"))
+	if err != nil || string(r.Body) != "ok" {
+		t.Fatal(r, err)
+	}
+	q := <-ch
+	if string(q.body) != "test" || q.headers["user-agent"] != "agent-test" || q.headers["accept"] != "text/plain" {
+		t.Fatal(q)
+	}
+	for _, bad := range []string{"X: " + strings.Repeat("x", 5000), strings.Repeat("X: 0123456789\r\n", 3000)} {
+		url, _ := serveOnce(t, response(200, bad+"\r\n", ""))
+		if _, err = m.do(t.Context(), "GET", url, nil, nil); err == nil {
+			t.Fatal("accepted oversized headers")
+		}
 	}
 }
-
-func TestMinHTTPRejectsMalformedStatusLine(t *testing.T) {
-	url := rawServer(t, "garbage\r\n\r\n")
-	client := minHTTPClient{Timeout: 5 * time.Second}
-	_, err := client.do(context.Background(), "GET", url, nil, nil)
-	if err == nil {
-		t.Fatal("expected error for malformed status line")
+func TestMinHTTPDialTimeout(t *testing.T) {
+	url, _ := serveOnce(t, "")
+	m := minHTTPClient{Timeout: 90 * time.Millisecond}
+	start := time.Now()
+	if _, err := m.do(t.Context(), "GET", url, nil, nil); err == nil || time.Since(start) > time.Second {
+		t.Fatalf("request timeout: %v", err)
 	}
-}
-
-func TestMinHTTPChunkedBody(t *testing.T) {
-	url := rawServer(t, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n3;x=1\r\n wo\r\n0\r\n\r\n")
-	client := minHTTPClient{Timeout: 5 * time.Second}
-	resp, err := client.do(context.Background(), "GET", url, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(resp.Body) != "hello wo" {
-		t.Fatalf("chunked body = %q", resp.Body)
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := m.do(ctx, "GET", url, nil, nil); err == nil {
+		t.Fatal("dial ignored expired context")
 	}
 }

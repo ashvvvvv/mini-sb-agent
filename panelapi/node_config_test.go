@@ -1,67 +1,113 @@
 package panelapi
 
 import (
-	"context"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 )
 
-func TestFetchNodeConfigReadsVLESSRealityFields(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/server/UniProxy/config" {
-			t.Fatalf("path = %s", r.URL.Path)
+func TestResolveVLESSDecryptionFromEncryptionSettings(t *testing.T) {
+	raw := []byte(`{
+		"protocol": "vless",
+		"server_port": 443,
+		"network": "tcp",
+		"tls": 2,
+		"flow": "xtls-rprx-vision",
+		"encryption": "mlkem768x25519plus",
+		"encryption_settings": {
+			"mode": "native",
+			"ticket": "600s",
+			"server_padding": "100-111-1111.75-0-111.50-0-3333",
+			"private_key": "test-pq-priv-key"
+		},
+		"tls_settings": {
+			"server_name": "board.example.com",
+			"dest": "board.example.com",
+			"server_port": "443",
+			"short_id": "1a2b3c4d",
+			"private_key": "reality-priv-key",
+			"mldsa65Seed": "mldsa65-seed-val",
+			"xver": "1"
 		}
-		if r.URL.Query().Get("token") != "tok" || r.URL.Query().Get("node_id") != "21" || r.URL.Query().Get("node_type") != "vless" {
-			t.Fatalf("query = %s", r.URL.RawQuery)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"protocol":"vless",
-			"listen_ip":"0.0.0.0",
-			"server_port":10001,
-			"network":"tcp",
-			"flow":"xtls-rprx-vision",
-			"tls":2,
-			"tls_settings":{"server_name":"www.apple.com","server_port":"443","private_key":"priv","short_id":"sid","allow_insecure":true},
-			"base_config":{"push_interval":60,"pull_interval":60}
-		}`))
-	}))
-	defer srv.Close()
-
-	cfg, err := NewClient(srv.URL, "tok", "21", "vless").FetchNodeConfig(context.Background())
+	}`)
+	cfg, err := decodeNodeConfig(raw)
 	if err != nil {
-		t.Fatalf("FetchNodeConfig: %v", err)
+		t.Fatalf("decodeNodeConfig: %v", err)
 	}
-	if cfg.Protocol != "vless" || cfg.ListenIP != "0.0.0.0" || cfg.ServerPort != 10001 || cfg.Flow != "xtls-rprx-vision" {
-		t.Fatalf("unexpected config: %+v", cfg)
+	dec, err := cfg.ResolveVLESSDecryption()
+	if err != nil {
+		t.Fatalf("ResolveVLESSDecryption: %v", err)
 	}
-	if cfg.TLSSettings.ServerName != "www.apple.com" || cfg.TLSSettings.ServerPort.String() != "443" || cfg.TLSSettings.PrivateKey != "priv" || cfg.TLSSettings.ShortID != "sid" {
-		t.Fatalf("unexpected tls settings: %+v", cfg.TLSSettings)
+	want := "mlkem768x25519plus.native.600s.100-111-1111.75-0-111.50-0-3333.test-pq-priv-key"
+	if dec != want {
+		t.Fatalf("decryption = %q, want %q", dec, want)
 	}
-	if cfg.BaseConfig.PullInterval != 60 || cfg.BaseConfig.PushInterval != 60 {
-		t.Fatalf("unexpected base config: %+v", cfg.BaseConfig)
+	tlsCfg := cfg.EffectiveTLSSettings()
+	if tlsCfg.Mldsa65Seed != "mldsa65-seed-val" {
+		t.Fatalf("mldsa65Seed = %q", tlsCfg.Mldsa65Seed)
+	}
+	if tlsCfg.Xver.Uint64() != 1 {
+		t.Fatalf("xver = %d, want 1", tlsCfg.Xver.Uint64())
 	}
 }
 
-func TestProbeNodeTypeSkipsMissingAndAcceptsHysteria2(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Query().Get("node_type") {
-		case "vless":
-			http.Error(w, `{"message":"Server does not exist"}`, http.StatusNotFound)
-		case "hysteria2":
-			_, _ = w.Write([]byte(`{"protocol":"hysteria","version":2,"server_port":10001,"tls_settings":{"server_name":"www.apple.com"}}`))
-		default:
-			http.Error(w, `{"message":"unexpected"}`, http.StatusBadRequest)
-		}
-	}))
-	defer srv.Close()
-
-	nodeType, cfg, err := ProbeNodeConfig(context.Background(), srv.URL, "tok", "22")
+func TestResolveVLESSDecryptionDefaultsToNone(t *testing.T) {
+	var cfg NodeConfig
+	dec, err := cfg.ResolveVLESSDecryption()
 	if err != nil {
-		t.Fatalf("ProbeNodeConfig: %v", err)
+		t.Fatalf("ResolveVLESSDecryption: %v", err)
 	}
-	if nodeType != "hysteria2" || cfg.Protocol != "hysteria" || cfg.Version != 2 {
-		t.Fatalf("got nodeType=%q cfg=%+v", nodeType, cfg)
+	if dec != "none" {
+		t.Fatalf("decryption = %q, want none", dec)
+	}
+}
+
+func TestDecodeNodeConfigFlowDefined(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         string
+		wantFlow    string
+		wantDefined bool
+	}{
+		{
+			name:        "explicit vision",
+			raw:         `{"protocol":"vless","server_port":443,"flow":"xtls-rprx-vision"}`,
+			wantFlow:    "xtls-rprx-vision",
+			wantDefined: true,
+		},
+		{
+			name:        "explicit empty",
+			raw:         `{"protocol":"vless","server_port":443,"flow":""}`,
+			wantFlow:    "",
+			wantDefined: true,
+		},
+		{
+			name:        "explicit null",
+			raw:         `{"protocol":"vless","server_port":443,"flow":null}`,
+			wantFlow:    "",
+			wantDefined: true,
+		},
+		{
+			name:        "omitted",
+			raw:         `{"protocol":"vless","server_port":443}`,
+			wantFlow:    "",
+			wantDefined: false,
+		},
+		{
+			name:        "wrapped data explicit vision",
+			raw:         `{"data":{"protocol":"vless","server_port":443,"flow":"xtls-rprx-vision"}}`,
+			wantFlow:    "xtls-rprx-vision",
+			wantDefined: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := decodeNodeConfig([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("decodeNodeConfig: %v", err)
+			}
+			if cfg.Flow != tc.wantFlow || cfg.FlowDefined != tc.wantDefined {
+				t.Fatalf("got Flow=%q FlowDefined=%v, want Flow=%q FlowDefined=%v",
+					cfg.Flow, cfg.FlowDefined, tc.wantFlow, tc.wantDefined)
+			}
+		})
 	}
 }

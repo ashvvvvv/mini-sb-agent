@@ -49,4 +49,37 @@ func TestTopologyRejectsUnsupportedOutbound(t *testing.T) {
 	if err := topology.Validate(); err == nil {
 		t.Fatal("expected unsupported outbound validation error")
 	}
+	topology2 := Topology{Nodes: []NodeSpec{{NodeID: "21", NodeType: "vless", Outbound: OutboundSpec{Type: "wireguard", Server: "127.0.0.1", ServerPort: 51820}}}}
+	if err := topology2.Validate(); err == nil {
+		t.Fatal("expected unsupported wireguard outbound validation error")
+	}
+}
+
+func TestTopologySupportsSSHNodesAndSocks5Outbounds(t *testing.T) {
+	data := []byte(`{
+  "nodes": [
+    {"node_id":"101","node_type":"ssh","listen":"198.51.100.10","outbound":{"type":"socks5","server":"127.0.0.1","server_port":10801}},
+    {"node_id":"102","node_type":"ssh-tunnel","outbound":{"type":"socks","server":"127.0.0.1","server_port":10802,"username":"u","password":"p"}},
+    {"node_id":"103","node_type":"ssh","outbound":{"type":"direct"}}
+  ]
+}`)
+	var topology Topology
+	if err := json.Unmarshal(data, &topology); err != nil {
+		t.Fatal(err)
+	}
+	if err := topology.Validate(); err != nil {
+		t.Fatalf("Validate ssh topology: %v", err)
+	}
+	if got := topology.Nodes[0].PanelNodeType(); got != "ssh" {
+		t.Fatalf("PanelNodeType = %q, want ssh", got)
+	}
+	if got := topology.Nodes[0].InboundTag(); got != "ssh-101-in" {
+		t.Fatalf("InboundTag = %q, want ssh-101-in", got)
+	}
+	if got := topology.Nodes[0].OutboundTag(); got != "node-ssh-101-out" {
+		t.Fatalf("OutboundTag = %q, want node-ssh-101-out", got)
+	}
+	if got := topology.Nodes[1].PanelNodeType(); got != "ssh" {
+		t.Fatalf("ssh-tunnel PanelNodeType = %q, want ssh", got)
+	}
 }

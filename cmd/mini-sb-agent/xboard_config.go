@@ -2,8 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -33,6 +34,8 @@ type xboardGenerateOptions struct {
 	NodeTypeOutPath string
 	CertPath        string
 	KeyPath         string
+	perNodeCert     bool
+	dryRun          bool
 }
 
 func runXboardGenerateConfig(args []string) int {
@@ -200,10 +203,36 @@ func buildSingBoxConfigFromNode(cfg panelapi.NodeConfig, opts xboardGenerateOpti
 
 // generateTopologyConfig builds a single sing-box process containing any number
 // of VLESS Reality / Hysteria2 inbounds. Each inbound gets a stable tag and an
-// inbound-matching route rule to its own direct or Shadowsocks outbound.
+// inbound-matching route rule to its own outbound.
 func generateTopologyConfig(ctx context.Context, panelURL, panelToken string, topology panelapi.Topology, out, certPath, keyPath string) error {
+	return generateTopologyWithFlows(ctx, panelURL, panelToken, topology, out, certPath, keyPath, nil)
+}
+
+func generateTopologyWithFlows(ctx context.Context, panelURL, panelToken string, topology panelapi.Topology, out, certPath, keyPath string, flows map[string]FlowOverride) error {
 	if err := topology.Validate(); err != nil {
 		return err
+	}
+	configs := make(map[string]panelapi.NodeConfig, len(topology.Nodes))
+	for _, node := range topology.Nodes {
+		cfg, err := panelapi.NewNodeClient(panelURL, panelToken, node).FetchNodeConfig(ctx)
+		if err != nil {
+			return fmt.Errorf("fetch node %s: %w", node.Key(), err)
+		}
+		configs[node.Key()] = cfg
+		if flows != nil && cfg.FlowDefined && node.PanelNodeType() == "vless" {
+			flows[node.InboundTag()] = FlowOverride{Flow: cfg.Flow, Set: true}
+		}
+	}
+	data, err := renderTopology(topology, configs, xboardGenerateOptions{Out: out, CertPath: certPath, KeyPath: keyPath, perNodeCert: len(topology.Nodes) > 1})
+	if err != nil {
+		return err
+	}
+	return writePrivateFile(out, data)
+}
+
+func renderTopology(topology panelapi.Topology, configs map[string]panelapi.NodeConfig, opts xboardGenerateOptions) ([]byte, error) {
+	if err := validateTopologyCapabilities(topology, currentBuildCapabilities()); err != nil {
+		return nil, err
 	}
 	var inbounds []any
 	outbounds := []any{
@@ -213,22 +242,19 @@ func generateTopologyConfig(ctx context.Context, panelURL, panelToken string, to
 	}
 	var rules []any
 	for _, node := range topology.Nodes {
-		cfg, err := panelapi.NewClient(panelURL, panelToken, node.NodeID, node.PanelNodeType()).FetchNodeConfig(ctx)
-		if err != nil {
-			return fmt.Errorf("fetch node %s: %w", node.Key(), err)
-		}
+		cfg := configs[node.Key()]
 		if err := validateNodeProtocol(node, cfg); err != nil {
-			return err
+			return nil, err
 		}
-		nodeOpts := xboardGenerateOptions{Out: out, CertPath: certPath, KeyPath: keyPath}
-		if len(topology.Nodes) > 1 && normalizeNodeMode(node.NodeType) == "hy2" {
-			base := filepath.Dir(out)
+		nodeOpts := opts
+		if opts.perNodeCert && node.PanelNodeType() == "hysteria" {
+			base := filepath.Dir(opts.Out)
 			nodeOpts.CertPath = filepath.Join(base, "cert-"+node.NodeID+".pem")
 			nodeOpts.KeyPath = filepath.Join(base, "key-"+node.NodeID+".pem")
 		}
 		inbound, err := inboundFromNodeConfig(cfg, nodeOpts, defaultListen(cfg.ListenIP))
 		if err != nil {
-			return fmt.Errorf("build node %s inbound: %w", node.Key(), err)
+			return nil, fmt.Errorf("build node %s inbound: %w", node.Key(), err)
 		}
 		inbound["tag"] = node.InboundTag()
 		inbounds = append(inbounds, inbound)
@@ -237,7 +263,7 @@ func generateTopologyConfig(ctx context.Context, panelURL, panelToken string, to
 		switch strings.ToLower(strings.TrimSpace(node.Outbound.Type)) {
 		case "direct":
 			outTag = "direct"
-		case "shadowsocks", "ss":
+		case "shadowsocks", "ss", "socks5", "socks":
 			outbounds = append(outbounds, outboundFromNodeSpec(node))
 		}
 		rules = append(rules, map[string]any{"inbound": []string{node.InboundTag()}, "outbound": outTag})
@@ -248,17 +274,20 @@ func generateTopologyConfig(ctx context.Context, panelURL, panelToken string, to
 		"outbounds": outbounds,
 		"route":     map[string]any{"rules": rules, "final": "block"},
 	}
-	data, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(out), 0755); err != nil {
-		return err
-	}
-	return os.WriteFile(out, data, 0600)
+	return json.MarshalIndent(root, "", "  ")
 }
 
 func outboundFromNodeSpec(node panelapi.NodeSpec) map[string]any {
+	switch strings.ToLower(strings.TrimSpace(node.Outbound.Type)) {
+	case "direct":
+		return map[string]any{"type": "direct", "tag": "direct"}
+	case "socks", "socks5":
+		return map[string]any{
+			"type": "socks", "version": "5", "tag": node.OutboundTag(),
+			"server": node.Outbound.Server, "server_port": node.Outbound.ServerPort,
+			"username": node.Outbound.Username, "password": node.Outbound.Password,
+		}
+	}
 	return map[string]any{
 		"type": "shadowsocks", "tag": node.OutboundTag(),
 		"server": node.Outbound.Server, "server_port": node.Outbound.ServerPort,
@@ -295,11 +324,11 @@ func vlessInboundFromNodeConfig(cfg panelapi.NodeConfig, listen string) (map[str
 			handshakePort = p
 		}
 	}
-	shortID := cfg.TLSSettings.ShortID
-	shortIDs := []string{}
-	if shortID != "" {
-		shortIDs = []string{shortID}
+	shortIDs := cfg.TLSSettings.ShortIDs
+	if len(shortIDs) == 0 && cfg.TLSSettings.ShortID != "" {
+		shortIDs = []string{cfg.TLSSettings.ShortID}
 	}
+	dest := firstNonEmpty(cfg.TLSSettings.Dest, serverName)
 	in := map[string]any{
 		"type":        "vless",
 		"tag":         "vless-in",
@@ -311,7 +340,8 @@ func vlessInboundFromNodeConfig(cfg panelapi.NodeConfig, listen string) (map[str
 			"server_name": serverName,
 			"reality": map[string]any{
 				"enabled":     true,
-				"handshake":   map[string]any{"server": serverName, "server_port": handshakePort},
+				"handshake":   map[string]any{"server": dest, "server_port": handshakePort},
+				"xver":        cfg.TLSSettings.Xver.Uint64(),
 				"private_key": cfg.TLSSettings.PrivateKey,
 				"short_id":    shortIDs,
 			},
@@ -334,8 +364,10 @@ func hy2InboundFromNodeConfig(cfg panelapi.NodeConfig, opts xboardGenerateOption
 		keyPath = filepath.Join(outDir, "key.pem")
 	}
 	serverName := firstNonEmpty(cfg.ServerName, cfg.TLSSettings.ServerName, "bing.com")
-	if err := ensureSelfSignedCert(certPath, keyPath, serverName); err != nil {
-		return nil, err
+	if !opts.dryRun {
+		if err := ensureSelfSignedCert(certPath, keyPath, serverName); err != nil {
+			return nil, err
+		}
 	}
 	in := map[string]any{
 		"type":        "hysteria2",
@@ -356,6 +388,7 @@ func hy2InboundFromNodeConfig(cfg panelapi.NodeConfig, opts xboardGenerateOption
 	if cfg.DownMbps > 0 {
 		in["down_mbps"] = cfg.DownMbps
 	}
+	in["ignore_client_bandwidth"] = cfg.IgnoreClientBandwidth
 	if cfg.Obfs != "" && cfg.ObfsPassword != "" {
 		in["obfs"] = map[string]any{"type": cfg.Obfs, "password": cfg.ObfsPassword}
 	}
@@ -371,13 +404,7 @@ func ensureSelfSignedCert(certPath, keyPath, serverName string) error {
 			return nil
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(certPath), 0755); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0755); err != nil {
-		return err
-	}
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return err
 	}
@@ -391,7 +418,7 @@ func ensureSelfSignedCert(certPath, keyPath, serverName string) error {
 		Subject:      pkix.Name{CommonName: serverName},
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.AddDate(10, 0, 0),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	if ip := net.ParseIP(serverName); ip != nil {
@@ -403,26 +430,36 @@ func ensureSelfSignedCert(certPath, keyPath, serverName string) error {
 	if err != nil {
 		return err
 	}
-	certFile, err := os.OpenFile(certPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	keyDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
 		return err
 	}
-	if err := pem.Encode(certFile, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
-		certFile.Close()
+	if err := writePrivateFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})); err != nil {
 		return err
 	}
-	if err := certFile.Close(); err != nil {
+	return writePrivateFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func writePrivateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	keyFile, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	f, err := os.CreateTemp(dir, ".private-*") // mode 0600
 	if err != nil {
 		return err
 	}
-	if err := pem.Encode(keyFile, &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}); err != nil {
-		keyFile.Close()
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return err
 	}
-	return keyFile.Close()
+	return os.Rename(f.Name(), path)
 }
 
 func firstNonEmpty(vals ...string) string {

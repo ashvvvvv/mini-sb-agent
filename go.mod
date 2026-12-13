@@ -1,8 +1,6 @@
 module mini-sb-agent
 
-go 1.25
-
-toolchain go1.25.0
+go 1.26.0
 
 require (
 	github.com/sagernet/sing v0.8.0-beta.6
@@ -68,6 +66,7 @@ require (
 	go.uber.org/zap/exp v0.3.0 // indirect
 	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba // indirect
 	golang.org/x/crypto v0.44.0 // indirect
+	golang.org/x/crypto/x509roots/fallback v0.0.0-20261211175646-6ecee1051c3c // indirect
 	golang.org/x/exp v0.0.0-20250911091902-df9299821621 // indirect
 	golang.org/x/mod v0.29.0 // indirect
 	golang.org/x/net v0.47.0 // indirect

@@ -35,6 +35,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/block"
 	"github.com/sagernet/sing-box/protocol/direct"
 	outboundDNS "github.com/sagernet/sing-box/protocol/dns"
+	"github.com/sagernet/sing-box/protocol/socks"
 	badjson "github.com/sagernet/sing/common/json"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -129,6 +130,7 @@ func minimalContext(parent context.Context) context.Context {
 
 	outbounds := outbound.NewRegistry()
 	direct.RegisterOutbound(outbounds)
+	socks.RegisterOutbound(outbounds)
 	block.RegisterOutbound(outbounds)
 	outboundDNS.RegisterOutbound(outbounds)
 	registerShadowsocksOutbound(outbounds)
@@ -332,7 +334,7 @@ func readHTTPRequest(conn net.Conn) (httpRequestLine, error) {
 // users are already applied per inbound by topologyPanel.FetchUsers; the
 // callback only prunes stale stats, because re-applying the merged list with
 // ApplyBox would put node A's users onto node B and break node isolation.
-// The shared-list ApplyBox path stays for legacy single/dual-node mode.
+// The shared-list ApplyBox path stays for single-node and local mode.
 func newPanelUsersCallback(topologyMode bool, users *UserManager, hook *Hook, inbounds func() map[string]adapter.Inbound) func([]panelapi.User) error {
 	if topologyMode {
 		return func([]panelapi.User) error {
@@ -365,6 +367,16 @@ func main() {
 	users := flag.String("users", "", "local neutral user map json for dynamic protocol users")
 	panelURL := flag.String("panel-url", "", "Panel API base URL; empty disables panel sync")
 	panelToken := flag.String("panel-token", "", "Panel API node token")
+	panelV2 := flag.Bool("panel-v2", false, "enable the V2 control plane")
+	var v2 v2Options
+	flag.StringVar(&v2.uid, "agent-uid", "", "V2 agent identity")
+	flag.StringVar(&v2.bootstrap, "bootstrap-token", "", "V2 one-time enrollment token")
+	flag.StringVar(&v2.envFile, "env-file", "", "V2 token file (default <state-dir>/agent.env)")
+	flag.StringVar(&v2.dir, "state-dir", ".", "V2 topology and certificate directory")
+	flag.StringVar(&v2.file, "state-file", "", "V2 traffic state (default <state-dir>/outbox.json)")
+	flag.DurationVar(&v2.retention, "ring-retention", panelapi.DefaultRingRetention, "V2 acknowledged traffic retention")
+	flag.BoolVar(&v2.retry, "retry-topology", false, "clear the V2 topology failure lock at startup")
+	flag.DurationVar(&v2.checkpointEvery, "checkpoint-every", 10*time.Second, "V2 local traffic checkpoint interval")
 	panelNodeID := flag.String("panel-node-id", "", "Panel API node id")
 	panelNodeType := flag.String("panel-node-type", "vless", "Panel API node type")
 	panelHY2NodeID := flag.String("panel-hy2-node-id", "", "Panel API HY2 node id for dual-node installs")
@@ -388,8 +400,29 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
 	if err := startRuntimeDebugLogger(ctx, *debugRuntimeLog, *debugRuntimeEvery); err != nil {
 		log.Fatal(err)
+	}
+	if *panelV2 {
+		if os.Getenv("GOMEMLIMIT") == "" {
+			debug.SetMemoryLimit(40 << 20)
+		}
+		v2.url, v2.token, v2.every, v2.wake = *panelURL, *panelToken, *panelEvery, hup
+		*panelToken = ""
+		v2.scavengeEvery = *scavengeEvery
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "api" {
+				v2.api = *api
+			}
+		})
+		code, err := runV2(ctx, v2)
+		if err != nil {
+			log.Printf("V2: %v", err)
+		}
+		os.Exit(code)
 	}
 	if *scavengeEvery > 0 {
 		go func() {
@@ -410,6 +443,7 @@ func main() {
 	// is created, generate the multi-node config, then continue startup.
 	var topology panelapi.Topology
 	var topologyNodes []panelapi.NodeSpec
+	flows := make(map[string]FlowOverride)
 	if *topologyPath != "" {
 		loaded, err := panelapi.LoadTopology(*topologyPath)
 		if err != nil {
@@ -423,7 +457,7 @@ func main() {
 		if *panelURL == "" || *panelToken == "" {
 			log.Fatal("-topology requires -panel-url and -panel-token")
 		}
-		if err := generateTopologyConfig(ctx, *panelURL, *panelToken, topology, *config, *topologyCert, *topologyKey); err != nil {
+		if err := generateTopologyWithFlows(ctx, *panelURL, *panelToken, topology, *config, *topologyCert, *topologyKey, flows); err != nil {
 			log.Fatal(err)
 		}
 		log.Printf("topology mode: %d node(s), config generated at %s", len(topologyNodes), *config)
@@ -446,6 +480,8 @@ func main() {
 		log.Fatal(err)
 	}
 	userManager := NewUserManager(*nodeRateMbps)
+	userManager.SetInboundFlows(flows)
+	defer userManager.Close()
 	h := &Hook{users: userManager}
 	b.Router().AppendTracker(h)
 
@@ -471,22 +507,22 @@ func main() {
 	}
 
 	var panel panelapi.Panel
-	if *topologyPath != "" {
+	inbounds := collectInbounds(b)
+	if *topologyPath == "" && *panelURL != "" && *panelHY2NodeID != "" {
+		topologyNodes, err = dualNodeSpecs(inbounds, *panelNodeID, *panelNodeType, *panelHY2NodeID, *panelHY2NodeType)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	topologyMode := len(topologyNodes) > 0
+	if topologyMode {
 		// Multi-node topology mode: one client per node, each reporting only
 		// its own inbound traffic; users are applied per inbound tag.
 		panel = newTopologyPanel(*panelURL, *panelToken, topologyNodes, func(byNode map[string][]panelapi.User) error {
-			return userManager.ApplyBoxByInbound(collectInbounds(b), groupNodeUsers(topologyNodes, byNode))
+			return userManager.ApplyBoxByInbound(inbounds, groupNodeUsers(topologyNodes, byNode))
 		})
 	} else if *panelURL != "" {
-		primary := panelapi.NewClient(*panelURL, *panelToken, *panelNodeID, *panelNodeType)
-		if *panelHY2NodeID != "" {
-			panel = panelapi.MultiPanel{Panels: []panelapi.Panel{
-				primary,
-				panelapi.NewClient(*panelURL, *panelToken, *panelHY2NodeID, *panelHY2NodeType),
-			}}
-		} else {
-			panel = primary
-		}
+		panel = panelapi.NewClient(*panelURL, *panelToken, *panelNodeID, *panelNodeType)
 	} else if *users != "" {
 		panel = panelapi.LocalUsers{Path: *users}
 	}
@@ -497,13 +533,19 @@ func main() {
 			Panel:    panel,
 			Snapshot: h.SnapshotDelta,
 			Commit:   h.CommitSnapshot,
-			Users:    newPanelUsersCallback(*topologyPath != "", userManager, h, func() map[string]adapter.Inbound { return collectInbounds(b) }),
+			Users:    newPanelUsersCallback(topologyMode, userManager, h, func() map[string]adapter.Inbound { return inbounds }),
 			Every:    *panelEvery,
 		}
 		syncerDone = syncer.Start(ctx)
 	}
 
-	<-ctx.Done()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case <-hup:
+			log.Print("SIGHUP received, continuing V1 sync")
+		}
+	}
 	// Wait for the periodic sync goroutine to fully return before closing
 	// the box: an in-flight user application (ApplyBox/ApplyBoxByInbound)
 	// must never race the box shutdown. Run's exit is bounded by the panel

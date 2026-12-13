@@ -9,6 +9,7 @@ package panelapi
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -17,26 +18,37 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	minHTTPTimeout  = 15 * time.Second
-	minHTTPMaxBody  = 16 << 20 // 16MB hard cap for a broken panel response
-	minHTTPReadBuf = 16 << 10
+	minHTTPTimeout = 15 * time.Second
+	minHTTPMaxBody = 16 << 20 // 16MB hard cap for a broken panel response
+	minHTTPReadBuf = 4 << 10  // 4KB read buffer (pooled across panel sync calls)
 )
 
+var minHTTPReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, minHTTPReadBuf)
+	},
+}
+
 type minHTTPClient struct {
-	Timeout time.Duration
+	Timeout         time.Duration
+	UserAgent       string
+	cacheOnce       sync.Once
+	tlsSessionCache tls.ClientSessionCache
 }
 
 type minHTTPResponse struct {
+	Headers    map[string]string
 	StatusCode int
 	Status     string
 	Body       []byte
 }
 
-func (m minHTTPClient) do(ctx context.Context, method, rawURL string, headers map[string]string, body []byte) (*minHTTPResponse, error) {
+func (m *minHTTPClient) do(ctx context.Context, method, rawURL string, headers map[string]string, body []byte) (*minHTTPResponse, error) {
 	timeout := m.Timeout
 	if timeout <= 0 {
 		timeout = minHTTPTimeout
@@ -56,25 +68,32 @@ func (m minHTTPClient) do(ctx context.Context, method, rawURL string, headers ma
 			port = "80"
 		}
 	}
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(u.Hostname(), port))
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(reqCtx, "tcp", net.JoinHostPort(u.Hostname(), port))
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	deadline := time.Now().Add(timeout)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
-	}
+	connRaw := conn
+	stop := context.AfterFunc(reqCtx, func() { _ = connRaw.Close() })
+	defer stop()
+	deadline, _ := reqCtx.Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
 	if u.Scheme == "https" {
-		tlsConn := tls.Client(conn, &tls.Config{
+		m.cacheOnce.Do(func() {
+			if m.tlsSessionCache == nil {
+				m.tlsSessionCache = tls.NewLRUClientSessionCache(4)
+			}
+		})
+		tlsConn := tls.Client(conn, &tls.Config{ClientSessionCache: m.tlsSessionCache,
 			ServerName: u.Hostname(),
 			NextProtos: []string{"http/1.1"},
 		})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		if err := tlsConn.HandshakeContext(reqCtx); err != nil {
 			return nil, err
 		}
 		conn = tlsConn
@@ -84,26 +103,52 @@ func (m minHTTPClient) do(ctx context.Context, method, rawURL string, headers ma
 	if u.Port() != "" {
 		hostHeader = net.JoinHostPort(u.Hostname(), u.Port())
 	}
-	var req strings.Builder
+	var req bytes.Buffer
+	if len(body) <= 64<<10 {
+		req.Grow(len(body) + 384)
+	}
 	req.WriteString(method)
 	req.WriteByte(' ')
 	req.WriteString(u.RequestURI())
 	req.WriteString(" HTTP/1.1\r\nHost: ")
 	req.WriteString(hostHeader)
 	req.WriteString("\r\n")
+	ua := m.UserAgent
+	if ua == "" {
+		ua = "mini-agent/2"
+	}
+	defaults := map[string]string{"User-Agent": ua, "Accept": "application/json", "Accept-Encoding": "identity", "Connection": "close"}
 	for key, value := range headers {
+		if strings.ContainsAny(key, "\r\n: \t") || strings.ContainsAny(value, "\r\n") {
+			return nil, fmt.Errorf("invalid request header")
+		}
+		for k := range defaults {
+			if strings.EqualFold(k, key) {
+				delete(defaults, k)
+			}
+		}
 		req.WriteString(key)
 		req.WriteString(": ")
 		req.WriteString(value)
 		req.WriteString("\r\n")
 	}
-	if len(body) > 0 {
+	for k, v := range defaults {
+		if strings.ContainsAny(v, "\r\n") {
+			return nil, fmt.Errorf("invalid header")
+		}
+		req.WriteString(k + ": " + v + "\r\n")
+	}
+	if len(body) > 0 || method == "POST" {
 		req.WriteString("Content-Length: ")
 		req.WriteString(strconv.Itoa(len(body)))
 		req.WriteString("\r\n")
 	}
-	req.WriteString("Connection: close\r\n\r\n")
-	if _, err := conn.Write([]byte(req.String())); err != nil {
+	req.WriteString("\r\n")
+	if len(body) <= 64<<10 {
+		req.Write(body)
+		body = nil
+	}
+	if _, err := conn.Write(req.Bytes()); err != nil {
 		return nil, err
 	}
 	if len(body) > 0 {
@@ -112,8 +157,14 @@ func (m minHTTPClient) do(ctx context.Context, method, rawURL string, headers ma
 		}
 	}
 
-	reader := bufio.NewReaderSize(conn, minHTTPReadBuf)
-	statusLine, err := reader.ReadString('\n')
+	reader := minHTTPReaderPool.Get().(*bufio.Reader)
+	reader.Reset(conn)
+	defer func() {
+		reader.Reset(nil)
+		minHTTPReaderPool.Put(reader)
+	}()
+	left := 32 << 10
+	statusLine, err := boundedLine(reader, &left)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +178,7 @@ func (m minHTTPClient) do(ctx context.Context, method, rawURL string, headers ma
 	}
 	respHeaders := make(map[string]string, 8)
 	for {
-		line, err := reader.ReadString('\n')
+		line, err := boundedLine(reader, &left)
 		if err != nil {
 			return nil, err
 		}
@@ -140,7 +191,9 @@ func (m minHTTPClient) do(ctx context.Context, method, rawURL string, headers ma
 		}
 	}
 	var respBody []byte
-	if strings.Contains(respHeaders["transfer-encoding"], "chunked") {
+	if statusCode == 204 || statusCode == 304 || (statusCode >= 100 && statusCode < 200) || strings.EqualFold(method, "HEAD") {
+		// A metadata-only response may still advertise a nonzero Content-Length.
+	} else if strings.Contains(strings.ToLower(respHeaders["transfer-encoding"]), "chunked") {
 		respBody, err = readChunkedBody(reader)
 	} else if cl := respHeaders["content-length"]; cl != "" {
 		var n int64
@@ -156,22 +209,35 @@ func (m minHTTPClient) do(ctx context.Context, method, rawURL string, headers ma
 			_, err = io.ReadFull(reader, respBody)
 		}
 	} else {
-		respBody, err = io.ReadAll(io.LimitReader(reader, minHTTPMaxBody))
+		respBody, err = io.ReadAll(io.LimitReader(reader, minHTTPMaxBody+1))
+		if len(respBody) > minHTTPMaxBody {
+			return nil, fmt.Errorf("panel response too large")
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
 	return &minHTTPResponse{
-		StatusCode: statusCode,
-		Status:     strings.Join(fields[1:], " "),
-		Body:       respBody,
+		Headers: respHeaders, StatusCode: statusCode,
+		Status: strings.Join(fields[1:], " "),
+		Body:   respBody,
 	}, nil
+}
+
+func boundedLine(r *bufio.Reader, left *int) (string, error) {
+	line, err := r.ReadSlice('\n')
+	*left -= len(line)
+	if *left < 0 || err == bufio.ErrBufferFull {
+		return "", fmt.Errorf("panel headers too large")
+	}
+	return string(line), err
 }
 
 func readChunkedBody(reader *bufio.Reader) ([]byte, error) {
 	var out []byte
 	for {
-		sizeLine, err := reader.ReadString('\n')
+		left := 32 << 10
+		sizeLine, err := boundedLine(reader, &left)
 		if err != nil {
 			return nil, err
 		}
@@ -188,7 +254,7 @@ func readChunkedBody(reader *bufio.Reader) ([]byte, error) {
 		}
 		if size == 0 {
 			for {
-				line, err := reader.ReadString('\n')
+				line, err := boundedLine(reader, &left)
 				if err != nil {
 					return nil, err
 				}
@@ -200,14 +266,19 @@ func readChunkedBody(reader *bufio.Reader) ([]byte, error) {
 		if size > minHTTPMaxBody || len(out)+int(size) > minHTTPMaxBody {
 			return nil, fmt.Errorf("panel chunked response too large")
 		}
-		chunk := make([]byte, size)
+		start := len(out)
+		out = append(out, make([]byte, size)...)
+		chunk := out[start:]
 		if _, err := io.ReadFull(reader, chunk); err != nil {
 			return nil, err
 		}
-		out = append(out, chunk...)
+
 		var crlf [2]byte
 		if _, err := io.ReadFull(reader, crlf[:]); err != nil {
 			return nil, err
+		}
+		if crlf != [2]byte{'\r', '\n'} {
+			return nil, fmt.Errorf("invalid chunk terminator")
 		}
 	}
 }

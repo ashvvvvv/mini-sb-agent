@@ -142,6 +142,9 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 	return nil
 }
 
+// TCPListener exposes the bound socket for in-process readiness checks.
+func (h *Inbound) TCPListener() net.Listener { return h.listener.TCPListener() }
+
 func (h *Inbound) Close() error {
 	return common.Close(
 		h.service,
