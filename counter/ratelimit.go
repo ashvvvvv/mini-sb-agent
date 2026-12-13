@@ -302,6 +302,7 @@ func (p *RateLimitedPacketConn) ReadPacket(buff *buf.Buffer) (M.Socksaddr, error
 	if err == nil && buff.Len() > 0 && p.readLimiter != nil {
 		allowed, waitErr := p.readLimiter.Allow(buff.Len())
 		if waitErr != nil {
+			buff.Reset()
 			err = waitErr
 		} else if !allowed {
 			buff.Reset()
@@ -317,6 +318,7 @@ func (p *RateLimitedPacketConn) WritePacket(buff *buf.Buffer, dest M.Socksaddr) 
 			return err
 		}
 		if !allowed {
+			buff.Release()
 			return nil
 		}
 	}

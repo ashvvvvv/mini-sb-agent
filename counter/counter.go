@@ -123,15 +123,26 @@ func (c *ConnCounter) Upstream() any { return c.ExtendedConn }
 
 type PacketConnCounter struct {
 	N.PacketConn
-	storage *TrafficStorage
+	storage    *TrafficStorage
+	countRead  bool
+	countWrite bool
 }
 
 func NewPacketConnCounter(conn N.PacketConn, s *TrafficStorage) N.PacketConn {
-	return &PacketConnCounter{PacketConn: conn, storage: s}
+	return &PacketConnCounter{PacketConn: conn, storage: s, countRead: true, countWrite: true}
 }
+
+func NewPacketReadCounter(conn N.PacketConn, s *TrafficStorage) N.PacketConn {
+	return &PacketConnCounter{PacketConn: conn, storage: s, countRead: true}
+}
+
+func NewPacketWriteCounter(conn N.PacketConn, s *TrafficStorage) N.PacketConn {
+	return &PacketConnCounter{PacketConn: conn, storage: s, countWrite: true}
+}
+
 func (p *PacketConnCounter) ReadPacket(buff *buf.Buffer) (M.Socksaddr, error) {
 	dest, err := p.PacketConn.ReadPacket(buff)
-	if err == nil && buff.Len() > 0 {
+	if p.countRead && err == nil && buff.Len() > 0 {
 		p.storage.UpCounter.Add(int64(buff.Len()))
 	}
 	return dest, err
@@ -139,7 +150,7 @@ func (p *PacketConnCounter) ReadPacket(buff *buf.Buffer) (M.Socksaddr, error) {
 func (p *PacketConnCounter) WritePacket(buff *buf.Buffer, dest M.Socksaddr) error {
 	n := buff.Len()
 	err := p.PacketConn.WritePacket(buff, dest)
-	if err == nil && n > 0 {
+	if p.countWrite && err == nil && n > 0 {
 		p.storage.DownCounter.Add(int64(n))
 	}
 	return err

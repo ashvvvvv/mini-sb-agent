@@ -78,9 +78,11 @@ func (h *Hook) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, m 
 		return conn
 	}
 	nodeRead, nodeWrite, userRead, userWrite := h.directionalLimiters(m.User)
-	conn = counter.NewPacketConnCounter(conn, h.tc(m.Inbound).GetCounter(h.ResolveUser(m.User)))
+	storage := h.tc(m.Inbound).GetCounter(h.ResolveUser(m.User))
+	conn = counter.NewPacketWriteCounter(conn, storage)
 	conn = counter.NewRateLimitedPacketConn(conn, nodeRead, nodeWrite)
 	conn = counter.NewRateLimitedPacketConn(conn, userRead, userWrite)
+	conn = counter.NewPacketReadCounter(conn, storage)
 	return conn
 }
 func (h *Hook) directionalLimiters(user string) (nodeRead, nodeWrite, userRead, userWrite *counter.RateLimiter) {
