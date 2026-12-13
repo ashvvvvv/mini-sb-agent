@@ -256,8 +256,8 @@ while [ "$#" -gt 0 ]; do
     --panel-url) PANEL_URL="${2:-}"; shift 2 ;;
     --panel-token) PANEL_TOKEN="${2:-}"; shift 2 ;;
     --panel-v2) PANEL_V2=1; shift ;;
-    --agent-uid) AGENT_UID="${2:-}"; shift 2 ;;
-    --bootstrap-token) BOOTSTRAP_TOKEN="${2:-}"; shift 2 ;;
+    --agent-uid) AGENT_UID="${2:-}"; PANEL_V2=1; shift 2 ;;
+    --bootstrap-token) BOOTSTRAP_TOKEN="${2:-}"; PANEL_V2=1; shift 2 ;;
     --state-dir) STATE_DIR="${2:-}"; shift 2 ;;
     --ring-retention) RING_RETENTION="${2:-}"; shift 2 ;;
     --panel-node-id) PANEL_NODE_ID="${2:-}"; shift 2 ;;

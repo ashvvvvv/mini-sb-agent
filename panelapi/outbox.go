@@ -372,19 +372,25 @@ func (o *Outbox) quarantine(conflict bool) error {
 	return nil
 }
 
-func (o *Outbox) finishRecovery(ctx context.Context, api TrafficAPI) error {
+func (o *Outbox) finishRecovery(ctx context.Context, api TrafficAPI, syncGen string) error {
 	s := o.State
 	r := s.PendingRecovery
 	receipt, err := api.RecoverTraffic(ctx, *r)
 	if err != nil {
 		var apiErr *TrafficAPIError
-		if errors.As(err, &apiErr) && apiErr.Code == "panel_generation_mismatch" && apiErr.PanelGeneration != "" && apiErr.PanelGeneration != r.PanelGeneration {
-			updated := *r
-			updated.PanelGeneration = apiErr.PanelGeneration
-			s.PendingRecovery = &updated
-			s.PanelGeneration = apiErr.PanelGeneration
-			if pErr := o.persist(s); pErr != nil {
-				return pErr
+		if errors.As(err, &apiErr) && apiErr.Code == "panel_generation_mismatch" {
+			nextGen := apiErr.PanelGeneration
+			if nextGen == "" {
+				nextGen = syncGen
+			}
+			if nextGen != "" && nextGen != r.PanelGeneration {
+				updated := *r
+				updated.PanelGeneration = nextGen
+				s.PendingRecovery = &updated
+				s.PanelGeneration = nextGen
+				if pErr := o.persist(s); pErr != nil {
+					return pErr
+				}
 			}
 		}
 		return err
@@ -474,7 +480,7 @@ func (o *Outbox) repairRange(ctx context.Context, api TrafficAPI, epoch string, 
 		return err
 	}
 	log.Printf("recovery_id=%s unrecoverable_ranges=%v", r.RecoveryID, gaps)
-	return o.finishRecovery(ctx, api)
+	return o.finishRecovery(ctx, api, generation)
 }
 func (o *Outbox) reconcile(ctx context.Context, api TrafficAPI, m SyncMeta) error {
 	s := o.State
@@ -550,7 +556,7 @@ func (o *Outbox) Reconcile(ctx context.Context, api TrafficAPI, m SyncMeta, push
 		m = SyncMeta{}
 	}
 	if o.State.PendingRecovery != nil {
-		if err = o.finishRecovery(ctx, api); err != nil {
+		if err = o.finishRecovery(ctx, api, m.PanelGeneration); err != nil {
 			return err
 		}
 	} else if err = o.reconcile(ctx, api, m); err != nil {

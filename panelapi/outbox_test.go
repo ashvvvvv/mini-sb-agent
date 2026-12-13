@@ -470,3 +470,30 @@ func TestRecoveryUpdatesPanelGenerationOn409Mismatch(t *testing.T) {
 		t.Fatalf("recovery retry failed: %+v", a.recoveries)
 	}
 }
+
+func TestRecoveryUpdatesPanelGenerationFromSyncHeaderFallback(t *testing.T) {
+	o := testOutbox(t, "")
+	a := &testLedger{}
+	accumulate(t, o, 1)
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, okLedger))
+	requireOK(t, os.Remove(o.Ring.Path))
+	accumulate(t, o, 1)
+	requireOK(t, o.Freeze())
+	// First call creates PendingRecovery with pg_1, then server returns 409 without panel_generation in body.
+	url1, _ := serveOnce(t, response(503, "", ""))
+	if err := o.FlushAndReconcile(t.Context(), NewControlPlaneClient(url1, "sample", "test"), SyncMeta{LedgerRecoveryStatus: "replay_required", PanelGeneration: "pg_1"}); err == nil {
+		t.Fatal("expected 503 error")
+	}
+	url2, _ := serveOnce(t, response(409, "", `{"error":"panel_generation_mismatch"}`))
+	if err := o.FlushAndReconcile(t.Context(), NewControlPlaneClient(url2, "sample", "test"), SyncMeta{PanelGeneration: "pg_3"}); err == nil {
+		t.Fatal("expected 409 mismatch error")
+	}
+	o = testOutbox(t, o.Path)
+	if o.State.PendingRecovery == nil || o.State.PendingRecovery.PanelGeneration != "pg_3" || o.State.PanelGeneration != "pg_3" {
+		t.Fatalf("expected fallback generation from SyncMeta: %+v", o.State.PendingRecovery)
+	}
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{}))
+	if o.State.PendingRecovery != nil || a.recoveries[0].PanelGeneration != "pg_3" {
+		t.Fatalf("recovery retry after fallback generation failed: %+v", a.recoveries)
+	}
+}
