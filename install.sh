@@ -4,6 +4,7 @@ set -eu
 APP="mini-sb-agent"
 REPO="ashvvvvv/mini-sb-agent"
 VERSION="v0.2.0"
+VERSION_SET="0"
 INSTALL_DIR="/opt/mini-sb-agent"
 RUN_DIR="/run/mini-sb-agent"
 SERVICE_NAME="mini-sb-agent"
@@ -287,7 +288,7 @@ while [ "$#" -gt 0 ]; do
     --gomaxprocs) GOMAXPROCS="${2:-}"; shift 2 ;;
     --godebug) GODEBUG="${2:-}"; shift 2 ;;
     --scavenge-every) SCAVENGE_EVERY="${2:-}"; shift 2 ;;
-    --version) VERSION="${2:-}"; shift 2 ;;
+    --version) VERSION="${2:-}"; VERSION_SET="1"; shift 2 ;;
     --force) FORCE="1"; shift ;;
     --yes) ASSUME_YES="1"; shift ;;
     --interactive) INTERACTIVE="1"; shift ;;
@@ -340,6 +341,7 @@ install_pkgs_if_needed() {
 install_pkgs_if_needed 0
 
 if [ "$PANEL_V2" = 1 ]; then
+  [ "$VERSION_SET" = "1" ] || VERSION="v0.3.0-v2"
   [ -n "$AGENT_UID" ] || err "V2 缺少 --agent-uid"
   [ -n "$PANEL_TOKEN" ] || [ -n "$BOOTSTRAP_TOKEN" ] || err "V2 需要 --panel-token 或 --bootstrap-token"
   [ -n "$STATE_DIR" ] && [ -n "$RING_RETENTION" ] || err "V2 状态目录和保留时间不能为空"
