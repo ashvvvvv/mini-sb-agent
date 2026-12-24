@@ -127,7 +127,7 @@ func TestP303ConflictQuarantinesAll(t *testing.T) {
 	a := &testLedger{fail: &TrafficAPIError{Code: "cursor_conflict", LastSeq: 7, EpochStatus: "sealed"}}
 	requireOK(t, o.FlushAndReconcile(t.Context(), a, okLedger))
 	requireOK(t, o.FlushAndReconcile(t.Context(), a, okLedger))
-	if o.State.Epoch == old || o.State.NextSeq != 1 || len(o.State.SealedEpochs) != 1 || o.State.Inflight != nil || len(o.State.Pending) != 0 || len(o.State.TrackerBaselines) != 0 || resets != 1 || len(a.pushes) != 1 {
+	if o.State.Epoch == old || o.State.NextSeq != 1 || len(o.State.SealedEpochs) != 0 || o.State.Inflight != nil || len(o.State.Pending) != 0 || len(o.State.TrackerBaselines) != 0 || resets != 1 || len(a.pushes) != 1 {
 		t.Fatal("old history escaped isolation")
 	}
 	files, _ := filepath.Glob(o.Path + ".quarantine.*.json")
@@ -136,9 +136,14 @@ func TestP303ConflictQuarantinesAll(t *testing.T) {
 	}
 	b, err := os.ReadFile(files[0])
 	requireOK(t, err)
-	var evidence OutboxState
+	var evidence struct {
+		OutboxState
+		ID       string            `json:"quarantine_id"`
+		Reason   string            `json:"reason"`
+		Conflict *conflictEvidence `json:"conflict"`
+	}
 	requireOK(t, json.Unmarshal(b, &evidence))
-	if evidence.Epoch != old || evidence.Inflight == nil || len(evidence.Pending) != 2 || evidence.TrackerBaselines["xray"].Last["x"][0] != 9 {
+	if evidence.Epoch != old || evidence.Inflight == nil || len(evidence.Pending) != 2 || evidence.TrackerBaselines["xray"].Last["x"][0] != 9 || evidence.ID == "" || evidence.Reason != "cursor_conflict" || evidence.Conflict == nil || evidence.Conflict.CommittedSeq != 7 || evidence.Conflict.EpochStatus != "sealed" {
 		t.Fatal("incomplete conflict evidence")
 	}
 	requireOK(t, o.Checkpoint(8, PendingTraffic{"vless:21": {2: {8, 1}}}, nil, time.Now(), false))
@@ -495,5 +500,137 @@ func TestRecoveryUpdatesPanelGenerationFromSyncHeaderFallback(t *testing.T) {
 	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{}))
 	if o.State.PendingRecovery != nil || a.recoveries[0].PanelGeneration != "pg_3" {
 		t.Fatalf("recovery retry after fallback generation failed: %+v", a.recoveries)
+	}
+}
+
+type quarantineRecord struct {
+	OutboxState
+	ID       string            `json:"quarantine_id"`
+	Reason   string            `json:"reason"`
+	Conflict *conflictEvidence `json:"conflict"`
+}
+
+func readQuarantineRecords(t *testing.T, outboxPath string) []quarantineRecord {
+	t.Helper()
+	files, err := filepath.Glob(outboxPath + ".quarantine.*.json")
+	requireOK(t, err)
+	records := make([]quarantineRecord, 0, len(files))
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		requireOK(t, err)
+		var rec quarantineRecord
+		requireOK(t, json.Unmarshal(b, &rec))
+		records = append(records, rec)
+	}
+	return records
+}
+
+func findQuarantineByReason(records []quarantineRecord, reason string) *quarantineRecord {
+	for i := range records {
+		if records[i].Reason == reason {
+			return &records[i]
+		}
+	}
+	return nil
+}
+
+func assertNoCorruptFiles(t *testing.T, outboxPath string) {
+	t.Helper()
+	files, err := filepath.Glob(outboxPath + ".corrupt.*")
+	requireOK(t, err)
+	if len(files) != 0 {
+		t.Fatalf("unexpected corrupt state files: %v", files)
+	}
+}
+
+func TestConflictOnSealedEpochClearsHistoryAndStopsSpinning(t *testing.T) {
+	o := testOutbox(t, "")
+	a := &testLedger{}
+	resets := 0
+	o.OnConflictReset = func() { resets++ }
+	accumulate(t, o, 1)
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, okLedger))
+	old := o.State.Epoch
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{LedgerRecoveryStatus: "conflict", PanelGeneration: "gen"}))
+	if o.SealedSummary() != old+":1" || o.State.LastAckedSeq != 0 || o.State.NextSeq != 1 || o.State.LastAckedHash != "" || resets != 1 {
+		t.Fatalf("expected active epoch in sealed history after first conflict, got %q seq=%d next=%d resets=%d", o.SealedSummary(), o.State.LastAckedSeq, o.State.NextSeq, resets)
+	}
+	active := o.State.Epoch
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{LedgerRecoveryStatus: "conflict", PanelGeneration: "gen", LedgerCommittedSeq: 0, LedgerCommittedHash: ""}))
+	if o.State.Epoch != active || o.State.NextSeq != 1 || o.State.LastAckedHash != "" || len(o.State.SealedEpochs) != 0 || o.SealedSummary() != "" || resets != 1 {
+		t.Fatalf("expected sealed epochs cleared in place, got epoch=%q sealed=%+v resets=%d", o.State.Epoch, o.State.SealedEpochs, resets)
+	}
+	if !o.State.valid() {
+		t.Fatal("state invalid after clearing sealed epochs")
+	}
+	requireOK(t, o.AdvanceRevision(map[string]struct{}{"vless:21": {}}, 2, 2))
+	if o.State.AckedTopologyRev != 0 {
+		t.Fatalf("topology revision advanced before clean ok sync: %d", o.State.AckedTopologyRev)
+	}
+	o = testOutbox(t, o.Path)
+	assertNoCorruptFiles(t, o.Path)
+	records := readQuarantineRecords(t, o.Path)
+	if len(records) != 2 || findQuarantineByReason(records, "cursor_conflict") == nil || findQuarantineByReason(records, "sealed_cursor_conflict") == nil {
+		t.Fatalf("unexpected quarantine records: %+v", records)
+	}
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{LedgerRecoveryStatus: "ok", PanelGeneration: "gen"}))
+	requireOK(t, o.AdvanceRevision(map[string]struct{}{"vless:21": {}}, 2, 2))
+	if o.State.AckedTopologyRev != 2 {
+		t.Fatalf("expected topology revision 2 after clearing sealed conflict, got %d", o.State.AckedTopologyRev)
+	}
+}
+
+func TestSealedConflictWithActiveProgressPreservesTraffic(t *testing.T) {
+	o := testOutbox(t, "")
+	a := &testLedger{}
+	resets := 0
+	o.OnConflictReset = func() { resets++ }
+	accumulate(t, o, 1)
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, okLedger))
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{LedgerRecoveryStatus: "conflict", PanelGeneration: "gen"}))
+	e2 := o.State.Epoch
+	accumulate(t, o, 2)
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{}))
+	h1 := o.State.LastAckedHash
+	accumulate(t, o, 2)
+	pushesBefore := len(a.pushes)
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{
+		LedgerRecoveryStatus: "conflict",
+		PanelGeneration:      "gen",
+		LedgerCommittedSeq:   1,
+		LedgerCommittedHash:  h1,
+	}))
+	if o.State.Epoch != e2 || o.State.LastAckedSeq != 1 || len(o.State.SealedEpochs) != 0 || len(o.State.Pending) != 2 || resets != 1 || len(a.pushes) != pushesBefore {
+		t.Fatalf("sealed conflict failed to preserve active state: %+v", o.State)
+	}
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{
+		LedgerRecoveryStatus: "ok",
+		PanelGeneration:      "gen",
+		LedgerCommittedSeq:   1,
+		LedgerCommittedHash:  h1,
+	}))
+	if o.State.LastAckedSeq != 2 || len(o.State.Pending) != 0 {
+		t.Fatalf("preserved pending batch not delivered: %+v", o.State)
+	}
+}
+
+func TestActiveConflictServerAheadDoesNotAppendToSealedEpochs(t *testing.T) {
+	o := testOutbox(t, "")
+	a := &testLedger{}
+	accumulate(t, o, 1)
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, okLedger))
+	e0 := o.State.Epoch
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{LedgerRecoveryStatus: "conflict", PanelGeneration: "gen"}))
+	accumulate(t, o, 1)
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{}))
+	e1 := o.State.Epoch
+	requireOK(t, o.FlushAndReconcile(t.Context(), a, SyncMeta{
+		LedgerRecoveryStatus: "conflict",
+		PanelGeneration:      "gen",
+		LedgerCommittedSeq:   3,
+		LedgerCommittedHash:  "server-seq-3",
+	}))
+	if o.State.Epoch == e1 || o.SealedSummary() != e0+":1" || len(o.State.SealedEpochs) != 1 {
+		t.Fatalf("server-ahead sync conflict should not append E1:1: %+v", o.State.SealedEpochs)
 	}
 }

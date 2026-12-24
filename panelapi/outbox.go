@@ -324,8 +324,10 @@ func (o *Outbox) Compact(now time.Time) error {
 	}
 	return o.persist(s)
 }
-func (s *OutboxState) rotate(epoch string) {
-	s.SealedEpochs = append([]SealedEpoch{{s.Epoch, s.LastAckedSeq, time.Now().UTC()}}, s.SealedEpochs...)
+func (s *OutboxState) rotate(epoch string, seal bool) {
+	if seal && s.LastAckedSeq > 0 {
+		s.SealedEpochs = append([]SealedEpoch{{s.Epoch, s.LastAckedSeq, time.Now().UTC()}}, s.SealedEpochs...)
+	}
 	s.Epoch = epoch
 	s.NextSeq = 1
 	s.LastAckedHash = ""
@@ -333,40 +335,68 @@ func (s *OutboxState) rotate(epoch string) {
 	s.Inflight = nil
 	s.PendingRecovery = nil
 }
-func (o *Outbox) quarantine(conflict bool) error {
-	s := o.State
+
+type conflictEvidence struct {
+	CommittedSeq  int64  `json:"committed_seq"`
+	CommittedHash string `json:"committed_hash,omitempty"`
+	MissingEpochs string `json:"missing_epochs,omitempty"`
+	EpochStatus   string `json:"epoch_status,omitempty"`
+}
+
+func (o *Outbox) writeQuarantine(reason string, evidence OutboxState, conflict *conflictEvidence) error {
 	id := randomID("q_")
-	reason := "permanent_invalid"
-	evidence := s
-	if conflict {
-		reason = "cursor_conflict"
-	} else {
-		evidence.Pending = nil
-		evidence.TrackerBaselines = nil
-	}
 	record := struct {
 		OutboxState
-		ID     string `json:"quarantine_id"`
-		Reason string `json:"reason"`
-	}{evidence, id, reason}
+		ID       string            `json:"quarantine_id"`
+		Reason   string            `json:"reason"`
+		Conflict *conflictEvidence `json:"conflict,omitempty"`
+	}{evidence, id, reason, conflict}
 	if err := writeJSON(o.Path+".quarantine."+id+".json", record); err != nil {
 		return err
 	}
 	log.Printf("%s: quarantine_id=%s", reason, id)
-	if conflict {
-		s.rotate(randomID("e_"))
-		s.Pending = PendingTraffic{}
-		s.PendingRev = 0
-		s.TrackerBaselines = nil
-		o.reconciled = false
-	} else {
-		s.NextSeq = s.Inflight.Seq
-		s.Inflight = nil
+	return nil
+}
+
+func (o *Outbox) quarantineInvalid() error {
+	s := o.State
+	evidence := s
+	evidence.Pending = nil
+	evidence.TrackerBaselines = nil
+	if err := o.writeQuarantine("permanent_invalid", evidence, nil); err != nil {
+		return err
 	}
+	s.NextSeq = s.Inflight.Seq
+	s.Inflight = nil
+	return o.persist(s)
+}
+
+func (o *Outbox) quarantineConflict(sealedOnly, sealCurrent bool, meta conflictEvidence) error {
+	s := o.State
+	reason := "cursor_conflict"
+	if sealedOnly {
+		reason = "sealed_cursor_conflict"
+	}
+	if err := o.writeQuarantine(reason, s, &meta); err != nil {
+		return err
+	}
+	if sealedOnly {
+		// Evidence (including SealedEpochs) is already durable above. Clear only
+		// SealedEpochs so the healthy active epoch keeps its pending/inflight
+		// traffic and baselines without rotating or resetting sources.
+		s.SealedEpochs = nil
+		o.reconciled = false
+		return o.persist(s)
+	}
+	s.rotate(randomID("e_"), sealCurrent)
+	s.Pending = PendingTraffic{}
+	s.PendingRev = 0
+	s.TrackerBaselines = nil
+	o.reconciled = false
 	if err := o.persist(s); err != nil {
 		return err
 	}
-	if conflict && o.OnConflictReset != nil {
+	if o.OnConflictReset != nil {
 		o.OnConflictReset()
 	}
 	return nil
@@ -400,7 +430,7 @@ func (o *Outbox) finishRecovery(ctx context.Context, api TrafficAPI, syncGen str
 	}
 	if r.OldEpoch == s.Epoch && r.NewEpoch != s.Epoch {
 		old := s.Inflight
-		s.rotate(r.NewEpoch)
+		s.rotate(r.NewEpoch, true)
 		if old != nil {
 			var p TrafficV2Payload
 			if err := json.Unmarshal(old.RawPayload, &p); err != nil {
@@ -482,32 +512,41 @@ func (o *Outbox) repairRange(ctx context.Context, api TrafficAPI, epoch string, 
 	log.Printf("recovery_id=%s unrecoverable_ranges=%v", r.RecoveryID, gaps)
 	return o.finishRecovery(ctx, api, generation)
 }
-func (o *Outbox) reconcile(ctx context.Context, api TrafficAPI, m SyncMeta) error {
+func (o *Outbox) reconcile(ctx context.Context, api TrafficAPI, m SyncMeta) (bool, error) {
 	s := o.State
 	if m.PanelGeneration != "" && m.PanelGeneration != s.PanelGeneration {
 		s.PanelGeneration = m.PanelGeneration
 		if err := o.persist(s); err != nil {
-			return err
+			return false, err
 		}
 	}
 	switch m.LedgerRecoveryStatus {
 	case "conflict":
-		return o.quarantine(true)
+		hasSealed := o.SealedSummary() != ""
+		activeMatches := m.LedgerCommittedSeq == s.LastAckedSeq && m.LedgerCommittedHash == s.LastAckedHash
+		sealedOnly := hasSealed && activeMatches
+		sealCurrent := m.LedgerCommittedSeq <= s.LastAckedSeq
+		meta := conflictEvidence{
+			CommittedSeq:  m.LedgerCommittedSeq,
+			CommittedHash: m.LedgerCommittedHash,
+			MissingEpochs: m.LedgerMissingEpochs,
+		}
+		return true, o.quarantineConflict(sealedOnly, sealCurrent, meta)
 	case "sealed_mismatch":
 		if m.LedgerMissingEpochs == "" {
-			return fmt.Errorf("missing sealed epoch intervals")
+			return false, fmt.Errorf("missing sealed epoch intervals")
 		}
 	case "replay_required":
 		if m.LedgerCommittedSeq < s.LastAckedSeq {
 			if err := o.repairRange(ctx, api, s.Epoch, m.LedgerCommittedSeq+1, s.LastAckedSeq, m.PanelGeneration); err != nil {
-				return err
+				return false, err
 			}
 		}
 	case "ok":
 		o.reconciled = m.PanelGeneration != "" && m.LedgerMissingEpochs == "" && m.LedgerCommittedSeq == s.LastAckedSeq && (s.LastAckedSeq == 0 || m.LedgerCommittedHash == s.LastAckedHash)
 	case "": // No watermark on an independent push tick.
 	default:
-		return fmt.Errorf("unknown ledger recovery status")
+		return false, fmt.Errorf("unknown ledger recovery status")
 	}
 	if m.LedgerMissingEpochs != "" {
 		for part := range strings.SplitSeq(m.LedgerMissingEpochs, ",") {
@@ -516,14 +555,14 @@ func (o *Outbox) reconcile(ctx context.Context, api TrafficAPI, m SyncMeta) erro
 			from, err1 := strconv.ParseInt(a, 10, 64)
 			to, err2 := strconv.ParseInt(b, 10, 64)
 			if epoch == "" || epoch == s.Epoch || err1 != nil || err2 != nil {
-				return fmt.Errorf("invalid sealed epoch interval")
+				return false, fmt.Errorf("invalid sealed epoch interval")
 			}
 			if err := o.repairRange(ctx, api, epoch, from, to, m.PanelGeneration); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // FinalFlush uses the caller's shutdown deadline and never advances the topology.
@@ -559,8 +598,11 @@ func (o *Outbox) Reconcile(ctx context.Context, api TrafficAPI, m SyncMeta, push
 		if err = o.finishRecovery(ctx, api, m.PanelGeneration); err != nil {
 			return err
 		}
-	} else if err = o.reconcile(ctx, api, m); err != nil {
-		return err
+	} else {
+		var stop bool
+		if stop, err = o.reconcile(ctx, api, m); err != nil || stop {
+			return err
+		}
 	}
 	if !push && o.State.Inflight == nil {
 		return nil
@@ -586,9 +628,10 @@ func (o *Outbox) Reconcile(ctx context.Context, api TrafficAPI, m SyncMeta, push
 			}
 			switch e.Code {
 			case "cursor_conflict":
-				return o.quarantine(true)
+				meta := conflictEvidence{CommittedSeq: e.LastSeq, EpochStatus: e.EpochStatus}
+				return o.quarantineConflict(false, e.LastSeq <= o.State.LastAckedSeq, meta)
 			case "permanent_invalid":
-				if err = o.quarantine(false); err != nil {
+				if err = o.quarantineInvalid(); err != nil {
 					return err
 				}
 				continue
